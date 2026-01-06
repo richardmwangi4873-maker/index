@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>docx placeholder replacer (fixed - handles split runs)</title>
+<script src="https://unpkg.com/jszip/dist/jszip.min.js"></script>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial;margin:20px;max-width:900px}
+  label{display:block;margin-top:10px}
+  input,select,textarea{width:100%;padding:8px;margin-top:6px}
+  button{margin-top:12px;padding:8px 12px;border-radius:6px;border:0;cursor:pointer}
+  .row{display:flex;gap:10px}
+  .note{font-size:13px;color:#444;margin-top:8px}
+  .preview{white-space:pre-wrap;border:1px dashed #ccc;padding:8px;margin-top:8px}
+</style>
+</head>
+<body>
+  <h2>Loan Form replacer (Automated)</h2>
+
+  <label>date (enter as DDMMYYYY — for example 22072025)</label>
+  <input id="dateInput" placeholder="22072025" />
+
+  <label>loan number</label>
+  <input id="loanNumber" placeholder="e.g. 1" />
+
+  <label>full name</label>
+  <input id="fullName" placeholder="e.g. Richard Mwangi" />
+
+  <label>id number</label>
+  <input id="idNumber" placeholder="e.g. 12345678" />
+
+  <label>county</label>
+  <input id="county" placeholder="e.g. Nairobi" />
+
+  <label>p.o. box</label>
+  <input id="poBox" placeholder="e.g. 744-00100" />
+
+  <label>loan amount (digits only, e.g. 150000)</label>
+  <input id="loanDigits" placeholder="e.g. 150000" />
+
+  <label>number of installments (digits)</label>
+  <input id="noInstallments" placeholder="e.g. 12" />
+
+  <label>installment amount (digits, e.g. 3500)</label>
+  <input id="installmentDigits" placeholder="e.g. 3500" />
+
+  <label>evaluation fee (enter value or leave blank)</label>
+  <input id="evaluationFee" placeholder="e.g. 500" />
+
+  <label id="regLabel">reg fee (only if loan number = 1)</label>
+  <input id="regFee" placeholder="enter if loan number = 1" />
+
+  <label>upload .docx</label>
+  <input id="fileInput" type="file" accept=".docx" />
+
+  <div class="row">
+    <button id="runBtn">process and download</button>
+    <button id="previewBtn">preview replacements (no download)</button>
+  </div>
+
+  <div id="status" class="note"></div>
+  <div id="preview" class="preview"></div>
+
+<script>
+const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+// ---------- helpers ----------
+function addCommas(n){
+  if (n === '' || n == null) return '';
+  const s = String(n);
+  return s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/*** NUMBER → WORDS (British "and") ***/
+function numberToWords(num){
+  if (isNaN(num) || num === null) return '';
+  num = Number(num);
+  if (num === 0) return 'zero';
+  const a = ['','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen'];
+  const b = ['','', 'twenty','thirty','forty','fifty','sixty','seventy','eighty','ninety'];
+  
+  function underThousand(n){
+    let str = '';
+    if (n >= 100){
+      str += a[Math.floor(n/100)] + ' hundred';
+      n = n % 100;
+      if (n) str += ' ';
+    }
+    if (n >= 20){
+      str += b[Math.floor(n/10)];
+      if (n % 10) str += ' ' + a[n%10];
+    } else if (n > 0){
+      str += a[n];
+    }
+    return str;
+  }
+
+  const parts = [];
+  const billions = Math.floor(num / 1e9);
+  if (billions) { parts.push(underThousand(billions) + ' billion'); num -= billions * 1e9; }
+  const millions = Math.floor(num / 1e6);
+  if (millions) { parts.push(underThousand(millions) + ' million'); num -= millions * 1e6; }
+  const thousands = Math.floor(num / 1000);
+  if (thousands) { parts.push(underThousand(thousands) + ' thousand'); num -= thousands * 1000; }
+  if (num) parts.push(underThousand(num));
+
+  if (parts.length > 1) {
+    const last = parts.pop();
+    return parts.join(' ') + ' and ' + last;
+  }
+  return parts[0];
+}
+
+/*** NEW FUNCTION — capitalises each word except “and” ***/
+function toTitleCaseMoney(str){
+  if (!str) return str;
+  return str
+    .toLowerCase()
+    .split(' ')
+    .map(w => w === 'and' ? 'and' : w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function ordinalSuffix(d){
+  const j = d % 10, k = d % 100;
+  if (k >= 11 && k <= 13) return d + 'TH';
+  if (j == 1) return d + 'ST';
+  if (j == 2) return d + 'ND';
+  if (j == 3) return d + 'RD';
+  return d + 'TH';
+}
+
+function parseDDMMYYYY(s){
+  if (!/^[0-9]{8}$/.test(s)) return null;
+  const d = parseInt(s.slice(0,2),10);
+  const m = parseInt(s.slice(2,4),10);
+  const y = parseInt(s.slice(4,8),10);
+  const date = new Date(y, m-1, d);
+  if (date.getFullYear() !== y || date.getMonth() !== m-1 || date.getDate() !== d) return null;
+  return {d,m,y};
+}
+
+function monthName(m){
+  return ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+}
+
+// ---------- build replacements ----------
+function buildReplacements(inputs){
+  const dt = parseDDMMYYYY(inputs.date);
+  if (!dt) return {error: 'invalid date — use DDMMYYYY like 22072025'};
+  const day = dt.d; const month = dt.m; const year = dt.y;
+
+  const fullDate = ordinalSuffix(day) + ' ' + monthName(month).toUpperCase() + ' ' + year;
+  const dateWithoutStrokes = `${day} ${monthName(month)} ${year}`;
+  const dateWithStrokes = `${String(day).padStart(2,'0')}/${String(month).padStart(2,'0')}/${year}`;
+
+  const loanDigitsRaw = parseInt(inputs.loanDigits.replace(/[^0-9]/g,''),10) || 0;
+  const loanDigits = addCommas(loanDigitsRaw);
+
+  const loanWords = toTitleCaseMoney(numberToWords(loanDigitsRaw)) + ' Shillings';
+
+  const installmentRaw = parseInt(inputs.installmentDigits.replace(/[^0-9]/g,''),10) || 0;
+  const installmentDigits = addCommas(installmentRaw);
+  const installmentWords = toTitleCaseMoney(numberToWords(installmentRaw)) + ' Shillings';
+
+  const noRaw = parseInt(inputs.noInstallments.replace(/[^0-9]/g,''),10) || 0;
+  const noInWords = toTitleCaseMoney(numberToWords(noRaw));
+
+  const nameCaps = inputs.fullName.toUpperCase();
+  const countyCaps = inputs.county.toUpperCase();
+
+  const evalFeeRaw = inputs.evaluationFee ? addCommas(parseInt(inputs.evaluationFee.replace(/[^0-9]/g,''),10)||0) : '';
+  const loanNumber = String(inputs.loanNumber).trim();
+
+  let regFeeValue = '';
+  if (loanNumber === '1'){
+    regFeeValue = inputs.regFee ? addCommas(parseInt(inputs.regFee.replace(/[^0-9]/g,''),10)||0) : '';
+  } else {
+    regFeeValue = '*N/A*';
+  }
+
+  const map = {
+    '{Date}': inputs.date,
+    '{LoanNumber}': loanNumber,
+    '{FullDate}': fullDate,
+    '{Name}': nameCaps,
+    '{ID}': inputs.idNumber,
+    '{PoBox}': inputs.poBox,
+    '{COUNTY}': countyCaps,
+    '{Loan in digits}': loanDigits,
+    '{Amount in words}': loanWords,
+    '{Date with strokes}': dateWithStrokes,
+    '{No}': String(noRaw),
+    '{Installment in digits}': installmentDigits,
+    '{Installment in words}': installmentWords,
+    '{No in words}': noInWords,
+    '{Evaluation fee}': evalFeeRaw,
+    '{Reg fee}': regFeeValue
+  };
+
+  return {map, dateWithoutStrokes};
+}
+
+// ---------- robust XML replacement ----------
+function replacePlaceholdersInXmlString(xmlString, map){
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
+
+  const tNodes = Array.from(xmlDoc.getElementsByTagNameNS(WORD_NS, 't'));
+
+  const texts = tNodes.map(n => n.textContent || '');
+  const cum = [];
+  let total = 0;
+  for (let i=0;i<texts.length;i++){
+    total += texts[i].length;
+    cum.push(total);
+  }
+  let fullText = texts.join('');
+
+  function indexToNodePos(index){
+    if (index < 0) return null;
+    for (let i=0;i<cum.length;i++){
+      if (index < cum[i]){
+        const prev = i===0 ? 0 : cum[i-1];
+        return {nodeIndex: i, offset: index - prev};
+      }
+    }
+    return null;
+  }
+
+  for (const key of Object.keys(map)){
+    let pos = fullText.indexOf(key);
+    while (pos !== -1){
+      const value = map[key];
+      const startPos = pos;
+      const endPos = pos + key.length;
+      const start = indexToNodePos(startPos);
+      const end = indexToNodePos(endPos - 1);
+      if (!start || !end) break;
+
+      const startNode = tNodes[start.nodeIndex];
+      const endNode = tNodes[end.nodeIndex];
+
+      const startText = startNode.textContent || '';
+      const endText = endNode.textContent || '';
+      const prefix = startText.slice(0, start.offset);
+      const suffix = endText.slice(end.offset + 1);
+
+      const replacementText = value;
+
+      const startRun = startNode.parentNode;
+      const endRun = endNode.parentNode;
+
+      const newRun = startRun.cloneNode(true);
+      const tChilds = Array.from(newRun.getElementsByTagNameNS(WORD_NS, 't'));
+      if (tChilds.length > 0){
+        tChilds[0].textContent = prefix + replacementText + suffix;
+      } else {
+        const tElem = xmlDoc.createElementNS(WORD_NS, 'w:t');
+        tElem.textContent = prefix + replacementText + suffix;
+        newRun.appendChild(tElem);
+      }
+
+      if (map[key] === '*N/A*'){
+        let rPr = Array.from(newRun.getElementsByTagNameNS(WORD_NS,'rPr'))[0];
+        if (!rPr){
+          rPr = xmlDoc.createElementNS(WORD_NS, 'w:rPr');
+          newRun.insertBefore(rPr, newRun.firstChild);
+        }
+        const iElem = xmlDoc.createElementNS(WORD_NS, 'w:i');
+        rPr.appendChild(iElem);
+      }
+
+      const parentOfRun = startRun.parentNode;
+      parentOfRun.insertBefore(newRun, startRun);
+
+      let nodeToRemove = startRun;
+      while (nodeToRemove){
+        const next = nodeToRemove.nextSibling;
+        parentOfRun.removeChild(nodeToRemove);
+        if (nodeToRemove === endRun) break;
+        nodeToRemove = next;
+      }
+
+      const updatedTNodes = Array.from(xmlDoc.getElementsByTagNameNS(WORD_NS, 't'));
+      tNodes.length = 0;
+      updatedTNodes.forEach(n => tNodes.push(n));
+
+      texts.length = updatedTNodes.length;
+      for (let i=0;i<updatedTNodes.length;i++){
+        texts[i] = updatedTNodes[i].textContent || '';
+      }
+
+      cum.length = 0;
+      total = 0;
+      for (let i=0;i<texts.length;i++){
+        total += texts[i].length;
+        cum.push(total);
+      }
+      fullText = texts.join('');
+
+      pos = fullText.indexOf(key, startPos + replacementText.length);
+    }
+  }
+
+  const serializer = new XMLSerializer();
+  return serializer.serializeToString(xmlDoc);
+}
+
+// ---------- preview ----------
+function generatePreviewText(map,dateWithoutStrokes){
+  return [
+    'Date without strokes', dateWithoutStrokes,
+    '', 'FullDate', map['{FullDate}'],
+    '', 'Date with strokes', map['{Date with strokes}'],
+    '', 'Name (caps)', map['{Name}'],
+    '', 'ID', map['{ID}'],
+    '', 'County (caps)', map['{COUNTY}'],
+    '', 'Loan in digits', map['{Loan in digits}'],
+    '', 'Loan in words', map['{Amount in words}'],
+    '', 'No (installments)', map['{No}'],
+    '', 'No in words', map['{No in words}'],
+    '', 'Installment digits', map['{Installment in digits}'],
+    '', 'Installment in words', map['{Installment in words}'],
+    '', 'Evaluation fee', map['{Evaluation fee}'],
+    '', 'Reg fee', map['{Reg fee}']
+  ].join('\n');
+}
+
+// ---------- main ----------
+document.getElementById('runBtn').addEventListener('click', async ()=>{ await process(true); });
+document.getElementById('previewBtn').addEventListener('click', async ()=>{ await process(false); });
+
+async function process(doDownload){
+  const fileInput = document.getElementById('fileInput');
+  const file = fileInput.files[0];
+  const status = document.getElementById('status');
+  const previewEl = document.getElementById('preview');
+
+  const inputs = {
+    date: document.getElementById('dateInput').value.trim(),
+    loanNumber: document.getElementById('loanNumber').value.trim(),
+    fullName: document.getElementById('fullName').value.trim(),
+    idNumber: document.getElementById('idNumber').value.trim(),
+    county: document.getElementById('county').value.trim(),
+    poBox: document.getElementById('poBox').value.trim(),
+    loanDigits: document.getElementById('loanDigits').value.trim(),
+    noInstallments: document.getElementById('noInstallments').value.trim(),
+    installmentDigits: document.getElementById('installmentDigits').value.trim(),
+    evaluationFee: document.getElementById('evaluationFee').value.trim(),
+    regFee: document.getElementById('regFee').value.trim()
+  };
+
+  const built = buildReplacements(inputs);
+  if (built.error){ status.textContent = built.error; return; }
+  const map = built.map;
+
+  if (!file){ status.textContent = 'upload a .docx file first'; return; }
+
+  status.textContent = 'processing...';
+
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const docPath = 'word/document.xml';
+    const xml = await zip.file(docPath).async('string');
+
+    const newXml = replacePlaceholdersInXmlString(xml, map);
+
+    zip.file(docPath, newXml);
+
+    if (doDownload){
+      const outBlob = await zip.generateAsync({type:'blob'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(outBlob);
+      a.download = file.name.replace(/\.docx$/i,'') + '_filled.docx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(a.href);
+      status.textContent = 'download started';
+    } else {
+      status.textContent = 'preview (no download)';
+    }
+
+    previewEl.textContent = generatePreviewText(map, built.dateWithoutStrokes);
+  } catch (e){
+    console.error(e);
+    status.textContent = 'error processing file — check console for details';
+  }
+}
+
+// show/hide reg fee
+document.getElementById('loanNumber').addEventListener('input', ()=>{
+  const v = document.getElementById('loanNumber').value.trim();
+  const lbl = document.getElementById('regLabel');
+  const rf = document.getElementById('regFee');
+  if (v === '1'){
+    lbl.textContent = 'reg fee (enter value because loan number = 1)';
+    rf.disabled = false;
+  } else {
+    lbl.textContent = 'reg fee (will be set to N/A)';
+    rf.disabled = true;
+    rf.value = '';
+  }
+});
+</script>
+</body>
+</html>
